@@ -141,7 +141,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (conversation.messages.lastOrNull()?.let { !it.isUser && it.cut } == true) reply(conversation, resume = true)
     }
 
-    fun stop() = c.engine.stop()
+    fun stop() {
+        cancelPrefill()
+        c.engine.stop()
+    }
 
     /** With [resume], the conversation ends with a reply that stopped short, and this carries on with it. */
     private fun reply(conversation: Conversation, resume: Boolean = false, sharedInstruction: String? = null) {
@@ -161,6 +164,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         replyJob = viewModelScope.launch {
             try {
                 saveChat(conversation)
+                if (c.engine.stopRequested) return@launch
                 if (!c.engine.load(model.id, c.models.file.path, s.contextSize, threadsFor(s))) {
                     _notice.value = (engineState.value as? LlamaEngine.State.Failed)?.message ?: "Couldn't start the model."
                     return@launch
@@ -191,25 +195,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         is LlamaEngine.Event.Text -> {
                             text.append(event.text)
                             // Marked cut until it finishes, in case Android stops the app first.
-                            updateReply { it.copy(text = text.toString(), cut = true) }
+                            updateReply { it.copy(text = text.toString(), cut = true, problem = null) }
                             if (System.nanoTime() - savedAt > SAVE_EVERY_NANOS) {
                                 savedAt = System.nanoTime()
                                 saveChat(_current.value)
                             }
                         }
                         is LlamaEngine.Event.Finished -> {
+                            val outcome = replyOutcome(event.end)
                             updateReply {
                                 it.copy(
                                     tokens = earlier.tokens + event.tokens,
                                     seconds = earlier.seconds + event.seconds,
-                                    cut = event.end in setOf(LlamaEngine.End.Length, LlamaEngine.End.Full, LlamaEngine.End.Failed),
+                                    cut = outcome.cut,
+                                    problem = outcome.problem,
                                 )
                             }
-                            when (event.end) {
-                                LlamaEngine.End.Full -> _notice.value = "The model ran out of memory for this conversation. The reply is incomplete. Try a larger context in Settings."
-                                LlamaEngine.End.Failed -> _notice.value = "The model stopped unexpectedly. The reply is incomplete. Try again."
-                                else -> Unit
-                            }
+                            outcome.problem?.let { _notice.value = it.message }
                         }
                     }
                 }
@@ -221,7 +223,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(NonCancellable) {
                     val now = _current.value
                     val last = now.messages.lastOrNull()
-                    val final = if (last != null && !last.isUser && last.text.isBlank()) {
+                    val final = if (last != null && !last.isUser && last.text.isBlank() && last.problem == null) {
                         now.copy(messages = now.messages.dropLast(1))
                     } else {
                         now
@@ -262,7 +264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             roles += "system"
             contents += s.systemPrompt
         }
-        conversation.messages.forEach {
+        conversation.messages.filterNot { !it.isUser && it.text.isBlank() }.forEach {
             roles += it.role
             contents += if (it.isUser) it.text else Thinking.split(it.text).answer
         }
@@ -352,7 +354,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         cancelPrefill()
         viewModelScope.launch {
             if (_generating.value) {
-                c.engine.stop()
+                stop()
                 replyJob?.join()
             }
             action()

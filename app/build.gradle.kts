@@ -145,7 +145,8 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
 
     testImplementation(libs.junit)
-    testImplementation("org.json:json:20240303")
+    // Android's org.json stub has no implementation in local JVM tests.
+    testImplementation(libs.json)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.junit)
     androidTestUtil(libs.androidx.test.orchestrator)

@@ -33,7 +33,15 @@ private const val ERR_TEMPLATE = -7
  * The conversation in the model's cache is kept in [sessionFile] whenever the model lets go,
  * so that picking the chat up again doesn't mean reading all of it again.
  */
-class LlamaEngine(private val nativeLibDir: String, private val sessionFile: File) {
+class LlamaEngine internal constructor(
+    private val nativeLibDir: String,
+    private val sessionFile: File,
+    private val backend: NativeBackend?,
+) {
+    constructor(nativeLibDir: String, sessionFile: File) : this(nativeLibDir, sessionFile, null)
+
+    // Keep JNI loading lazy, on the first native call rather than the app's startup thread.
+    private val native: NativeBackend get() = backend ?: Native
 
     sealed interface State {
         data object Empty : State
@@ -77,8 +85,10 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
     private var initialized = false
     private var loadedKey: String? = null
 
+    /** Stop was tapped since the last [beginReply]. */
     @Volatile
-    private var stopRequested = false
+    var stopRequested = false
+        private set
 
     private val _state = MutableStateFlow<State>(State.Empty)
     val state: StateFlow<State> = _state.asStateFlow()
@@ -89,12 +99,12 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
             val key = "$modelId|$path|$contextSize|$threads"
             if (key == loadedKey && _state.value is State.Ready) return@withContext true
             if (!initialized) {
-                Native.init(nativeLibDir)
+                native.init(nativeLibDir)
                 initialized = true
             }
-            if (loadedKey != null) Native.saveSession(sessionFile.path)  // reloading with new settings
+            if (loadedKey != null) native.saveSession(sessionFile.path)  // reloading with new settings
             _state.value = State.Loading(modelId)
-            val allocated = Native.load(path, contextSize, threads.generation, threads.batch)
+            val allocated = native.load(path, contextSize, threads.generation, threads.batch)
             if (allocated < 0) {
                 loadedKey = null
                 _state.value = State.Failed(modelId, messageFor(allocated))
@@ -103,15 +113,15 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
                 loadedKey = key
                 if (sessionFile.exists()) {
                     // Older caches have no chat owner. Rebuild those once so deletion is unambiguous.
-                    if (Native.sessionChatId(sessionFile.path) == null || !Native.loadSession(sessionFile.path)) {
+                    if (native.sessionChatId(sessionFile.path) == null || !native.loadSession(sessionFile.path)) {
                         sessionFile.delete()
                     }
                 }
                 _state.value = State.Ready(
                     modelId = modelId,
-                    description = Native.describe()?.toString(Charsets.UTF_8).orEmpty(),
+                    description = native.describe()?.toString(Charsets.UTF_8).orEmpty(),
                     contextSize = allocated,
-                    canThink = Native.supportsThinking(),
+                    canThink = native.supportsThinking(),
                 )
                 true
             }
@@ -123,6 +133,7 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
      * messages ("system", "user" or "assistant"). With [resume], the last message is a reply
      * that was cut off, and the flow carries on with it. Call [stop] to end the reply early;
      * the flow then finishes normally with whatever was generated.
+     * Call [beginReply] before loading, so that [stop] covers that work too.
      */
     fun generate(
         roles: List<String>, contents: List<String>, options: Options, resume: Boolean = false, chatId: String = "",
@@ -133,7 +144,7 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
                 emit(Event.Finished(0, 0.0, End.Stopped))
                 return@withLock
             }
-            val promptTokens = Native.prompt(
+            val promptTokens = native.prompt(
                 bytes(roles),
                 bytes(contents),
                 resume,
@@ -147,18 +158,18 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
                 chatId.toByteArray(Charsets.UTF_8),
             )
             if (promptTokens < 0) throw EngineException(promptTokens, messageFor(promptTokens))
-            if (stopRequested) Native.stop()
+            if (stopRequested) native.stop()
             emit(Event.Started(promptTokens))
 
             val start = System.nanoTime()
             var tokens = 0
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val piece = Native.next() ?: break
+                val piece = native.next() ?: break
                 tokens++
                 if (piece.isNotEmpty()) emit(Event.Text(piece.toString(Charsets.UTF_8)))
             }
-            val end = End.entries.getOrElse(Native.ended()) { End.None }
+            val end = End.entries.getOrElse(native.ended()) { End.None }
             emit(Event.Finished(tokens, (System.nanoTime() - start) / 1e9, end))
         }
     }.flowOn(dispatcher)
@@ -166,7 +177,7 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
     /** Starts a user request, before loading or waiting for the engine. */
     fun beginReply() {
         stopRequested = false
-        Native.beginReply()
+        native.beginReply()
     }
 
     /** Fits shared text using the model's tokenizer, including the chat format and reply reserve. */
@@ -177,7 +188,7 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
         withContext(dispatcher) {
             if (stopRequested) throw EngineException(ERR_ABORTED, messageFor(ERR_ABORTED))
             val encoded = text.toByteArray(Charsets.UTF_8)
-            val length = Native.fitShared(
+            val length = native.fitShared(
                 bytes(roles), bytes(contents), instruction.toByteArray(Charsets.UTF_8), encoded, thinking, maxTokens,
             )
             if (stopRequested) throw EngineException(ERR_ABORTED, messageFor(ERR_ABORTED))
@@ -188,7 +199,7 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
 
     fun stop() {
         stopRequested = true
-        Native.stop()
+        native.stop()
     }
 
     /**
@@ -199,19 +210,19 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
         mutex.withLock {
             withContext(dispatcher) {
                 if (_state.value is State.Ready) {
-                    Native.prefill(bytes(roles), bytes(contents), thinking, maxTokens, chatId.toByteArray(Charsets.UTF_8))
+                    native.prefill(bytes(roles), bytes(contents), thinking, maxTokens, chatId.toByteArray(Charsets.UTF_8))
                 }
             }
         }
     }
 
     /** Ends a running [prefill], for when the user moves to another chat. */
-    fun cancelPrefill() = Native.cancelPrefill()
+    fun cancelPrefill() = native.cancelPrefill()
 
     /** Writes the conversation in the cache to disk, once nothing else is running. */
     suspend fun saveSession() = mutex.withLock {
         withContext(dispatcher) {
-            if (loadedKey != null) Native.saveSession(sessionFile.path)
+            if (loadedKey != null) native.saveSession(sessionFile.path)
         }
     }
 
@@ -222,8 +233,8 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
     suspend fun release(stillWanted: () -> Boolean) = mutex.withLock {
         withContext(dispatcher) {
             if (loadedKey != null && !stillWanted()) {
-                Native.saveSession(sessionFile.path)
-                Native.unload()
+                native.saveSession(sessionFile.path)
+                native.unload()
                 loadedKey = null
                 _state.value = State.Empty
             }
@@ -233,10 +244,10 @@ class LlamaEngine(private val nativeLibDir: String, private val sessionFile: Fil
     /** Drops only this chat's live/saved cache, or both unconditionally when deleting all chats. */
     suspend fun forget(chatId: String? = null) = mutex.withLock {
         withContext(dispatcher) {
-            if (loadedKey != null && (chatId == null || Native.chatId()?.toString(Charsets.UTF_8) == chatId)) {
-                Native.forget()
+            if (loadedKey != null && (chatId == null || native.chatId()?.toString(Charsets.UTF_8) == chatId)) {
+                native.forget()
             }
-            if (chatId == null || Native.sessionChatId(sessionFile.path)?.toString(Charsets.UTF_8) == chatId) {
+            if (chatId == null || native.sessionChatId(sessionFile.path)?.toString(Charsets.UTF_8) == chatId) {
                 sessionFile.delete()
             }
         }
