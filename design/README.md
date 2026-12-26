@@ -4,8 +4,8 @@ Autark's launcher icon is Inter Tight SemiBold's capital A, the face of the AUTA
 out and the app's orange core put where it was. The legs take a piyushbodaa.com headline's two tones, lit and quiet,
 on night.
 
-The design board (mark, phone screens, construction, sizes, other directions) is `board/`, deployed to the `autark`
-project on Vercel: https://autark-piyushbodaa.vercel.app (behind Vercel login).
+The design board (mark, phone screens, construction, sizes, other directions) is `board/`, on Firebase Hosting:
+https://piyushbodaa-autark.web.app. Every merge to `main` that changes it is deployed by `.github/workflows/deploy.yml`.
 
 ## Files
 
