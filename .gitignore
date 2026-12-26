@@ -24,3 +24,4 @@ captures/
 *.onnx
 *.tflite
 *.task
+.firebase/

@@ -24,20 +24,20 @@ class LlamaEngineTest {
     @Test fun stopDuringLoadPreventsPromptAndDoesNotStopTheNextReply() = runBlocking {
         val backend = FakeBackend().apply { blockLoad = true }
         val engine = engine(backend)
-        val request = ReplyRequest()
+        engine.beginReply()
         val loading = async(Dispatchers.Default) { engine.load("test", "none", 4096, threads) }
         try {
             assertTrue(backend.loading.await(5, TimeUnit.SECONDS))
-            request.stop()
             engine.stop()
         } finally {
             backend.releaseLoad.countDown()
         }
         assertTrue(loading.await())
-        val stopped = engine.generate(listOf("user"), listOf("hello"), options, request = request).toList()
+        val stopped = engine.generate(listOf("user"), listOf("hello"), options).toList()
         assertEquals(LlamaEngine.Event.Finished(0, 0.0, LlamaEngine.End.Stopped), stopped.single())
         assertEquals(0, backend.prompts)
 
+        engine.beginReply()
         val next = engine.generate(listOf("user"), listOf("next"), options).toList()
         assertEquals(1, backend.prompts)
         assertEquals(LlamaEngine.End.Done, (next.last() as LlamaEngine.Event.Finished).end)
@@ -49,12 +49,11 @@ class LlamaEngineTest {
         engine.load("test", "none", 4096, threads)
         val prefill = async(Dispatchers.Default) { engine.prefill(listOf("user"), listOf("old"), false, 1024) }
         assertTrue(backend.prefilling.await(5, TimeUnit.SECONDS))
-        val request = ReplyRequest()
+        engine.beginReply()
         val reply = async(Dispatchers.Default) {
-            engine.generate(listOf("user"), listOf("new"), options, request = request).toList()
+            engine.generate(listOf("user"), listOf("new"), options).toList()
         }
         try {
-            request.stop()
             engine.stop()
         } finally {
             backend.releasePrefill.countDown()
@@ -71,12 +70,11 @@ class LlamaEngineTest {
         }
         val engine = engine(backend)
         engine.load("test", "none", 4096, threads)
-        val request = ReplyRequest()
+        engine.beginReply()
         val events = mutableListOf<LlamaEngine.Event>()
-        engine.generate(listOf("user"), listOf("hello"), options, request = request).collect { event ->
+        engine.generate(listOf("user"), listOf("hello"), options).collect { event ->
             events += event
             if (event is LlamaEngine.Event.Text) {
-                request.stop()
                 engine.stop()
             }
         }
@@ -119,11 +117,15 @@ class LlamaEngineTest {
         }
         override fun describe() = "test".toByteArray()
         override fun supportsThinking() = true
+        override fun beginReply() { stopped = false }
+        override fun fitShared(roles: Array<ByteArray>, contents: Array<ByteArray>, instruction: ByteArray,
+            text: ByteArray, thinking: Boolean, maxTokens: Int) = text.size
+        override fun chatId(): ByteArray? = null
+        override fun sessionChatId(path: String): ByteArray? = null
         override fun prompt(roles: Array<ByteArray>, contents: Array<ByteArray>, resume: Boolean,
             thinking: Boolean, temperature: Float, topP: Float, topK: Int, minP: Float,
-            presencePenalty: Float, maxTokens: Int): Int {
+            presencePenalty: Float, maxTokens: Int, chatId: ByteArray): Int {
             prompts++
-            stopped = false // Matches the native prompt's reset.
             return 10
         }
         override fun ended() = (if (stopped) LlamaEngine.End.Stopped else end).ordinal
@@ -134,7 +136,7 @@ class LlamaEngineTest {
             piecesSent++
             return piece.toByteArray()
         }
-        override fun prefill(roles: Array<ByteArray>, contents: Array<ByteArray>, thinking: Boolean, maxTokens: Int): Int {
+        override fun prefill(roles: Array<ByteArray>, contents: Array<ByteArray>, thinking: Boolean, maxTokens: Int, chatId: ByteArray): Int {
             prefilling.countDown()
             if (blockPrefill) check(releasePrefill.await(5, TimeUnit.SECONDS))
             return 0

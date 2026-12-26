@@ -6,16 +6,21 @@ internal interface NativeBackend {
     fun load(path: String, contextSize: Int, threads: Int, batchThreads: Int): Int
     fun describe(): ByteArray?
     fun supportsThinking(): Boolean
+    fun beginReply()
+    fun fitShared(roles: Array<ByteArray>, contents: Array<ByteArray>, instruction: ByteArray, text: ByteArray,
+        thinking: Boolean, maxTokens: Int): Int
     fun prompt(roles: Array<ByteArray>, contents: Array<ByteArray>, resume: Boolean,
         thinking: Boolean, temperature: Float, topP: Float, topK: Int, minP: Float,
-        presencePenalty: Float, maxTokens: Int): Int
+        presencePenalty: Float, maxTokens: Int, chatId: ByteArray): Int
     fun ended(): Int
     fun next(): ByteArray?
-    fun prefill(roles: Array<ByteArray>, contents: Array<ByteArray>, thinking: Boolean, maxTokens: Int): Int
+    fun prefill(roles: Array<ByteArray>, contents: Array<ByteArray>, thinking: Boolean, maxTokens: Int, chatId: ByteArray): Int
     fun stop()
     fun cancelPrefill()
     fun saveSession(path: String): Boolean
     fun loadSession(path: String): Boolean
+    fun chatId(): ByteArray?
+    fun sessionChatId(path: String): ByteArray?
     fun forget()
     fun unload()
 }
@@ -35,6 +40,15 @@ internal object Native : NativeBackend {
 
     override external fun supportsThinking(): Boolean
 
+    /** Clears the stop flag once, before a user request starts loading. Safe from any thread. */
+    override external fun beginReply()
+
+    /** Returns a fitting UTF-8 prefix length, or a negative error code. */
+    override external fun fitShared(
+        roles: Array<ByteArray>, contents: Array<ByteArray>, instruction: ByteArray, text: ByteArray,
+        thinking: Boolean, maxTokens: Int,
+    ): Int
+
     /**
      * Returns the prompt length in tokens, or a negative error code. With [resume], the last
      * message is a reply that was cut off, and [next] carries on with it.
@@ -50,6 +64,7 @@ internal object Native : NativeBackend {
         minP: Float,
         presencePenalty: Float,
         maxTokens: Int,
+        chatId: ByteArray,
     ): Int
 
     /** How the last reply ended, as LlamaEngine.End's ordinal. */
@@ -62,7 +77,9 @@ internal object Native : NativeBackend {
      * Processes a conversation ahead of the next [prompt], so that only the new message is left
      * to do. Returns the number of tokens cached, or a negative error code.
      */
-    override external fun prefill(roles: Array<ByteArray>, contents: Array<ByteArray>, thinking: Boolean, maxTokens: Int): Int
+    override external fun prefill(
+        roles: Array<ByteArray>, contents: Array<ByteArray>, thinking: Boolean, maxTokens: Int, chatId: ByteArray,
+    ): Int
 
     /** Ends the reply being prepared or generated. Safe to call from any thread. */
     override external fun stop()
@@ -75,6 +92,10 @@ internal object Native : NativeBackend {
 
     /** Picks up a conversation written by [saveSession] for the same model. */
     override external fun loadSession(path: String): Boolean
+
+    /** The owners of the live and saved caches, which may be different chats. */
+    override external fun chatId(): ByteArray?
+    override external fun sessionChatId(path: String): ByteArray?
 
     /** Empties the cache. */
     override external fun forget()

@@ -1,0 +1,18 @@
+{
+  "hosting": {
+    "site": "piyushbodaa-autark",
+    "public": "design/board",
+    "ignore": [],
+    "headers": [
+      {
+        "source": "**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=0, s-maxage=3600, must-revalidate"
+          }
+        ]
+      }
+    ]
+  }
+}

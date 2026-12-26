@@ -11,10 +11,10 @@ class ReplyOutcomeTest {
         assertEquals(ReplyOutcome(), replyOutcome(LlamaEngine.End.Stopped))
     }
 
-    @Test fun onlyLengthLimitedRepliesOfferContinue() {
+    @Test fun repliesThatStoppedShortOfferContinueAndSayWhy() {
         assertEquals(ReplyOutcome(cut = true), replyOutcome(LlamaEngine.End.Length))
-        assertEquals(ReplyOutcome(problem = ReplyProblem.ContextFull), replyOutcome(LlamaEngine.End.Full))
-        assertEquals(ReplyOutcome(problem = ReplyProblem.Failed), replyOutcome(LlamaEngine.End.Failed))
-        assertEquals(ReplyOutcome(problem = ReplyProblem.Failed), replyOutcome(LlamaEngine.End.None))
+        assertEquals(ReplyOutcome(cut = true, problem = ReplyProblem.ContextFull), replyOutcome(LlamaEngine.End.Full))
+        assertEquals(ReplyOutcome(cut = true, problem = ReplyProblem.Failed), replyOutcome(LlamaEngine.End.Failed))
+        assertEquals(ReplyOutcome(cut = true, problem = ReplyProblem.Failed), replyOutcome(LlamaEngine.End.None))
     }
 }

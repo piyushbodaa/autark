@@ -85,8 +85,10 @@ class LlamaEngine internal constructor(
     private var initialized = false
     private var loadedKey: String? = null
 
+    /** Stop was tapped since the last [beginReply]. */
     @Volatile
-    private var stopRequested = false
+    var stopRequested = false
+        private set
 
     private val _state = MutableStateFlow<State>(State.Empty)
     val state: StateFlow<State> = _state.asStateFlow()
@@ -109,7 +111,12 @@ class LlamaEngine internal constructor(
                 false
             } else {
                 loadedKey = key
-                if (sessionFile.exists() && !native.loadSession(sessionFile.path)) sessionFile.delete()
+                if (sessionFile.exists()) {
+                    // Older caches have no chat owner. Rebuild those once so deletion is unambiguous.
+                    if (native.sessionChatId(sessionFile.path) == null || !native.loadSession(sessionFile.path)) {
+                        sessionFile.delete()
+                    }
+                }
                 _state.value = State.Ready(
                     modelId = modelId,
                     description = native.describe()?.toString(Charsets.UTF_8).orEmpty(),
@@ -126,16 +133,14 @@ class LlamaEngine internal constructor(
      * messages ("system", "user" or "assistant"). With [resume], the last message is a reply
      * that was cut off, and the flow carries on with it. Call [stop] to end the reply early;
      * the flow then finishes normally with whatever was generated.
-     * Create [request] before loading when Stop must also cover that pending work.
+     * Call [beginReply] before loading, so that [stop] covers that work too.
      */
     fun generate(
-        roles: List<String>, contents: List<String>, options: Options,
-        resume: Boolean = false, request: ReplyRequest = ReplyRequest(),
+        roles: List<String>, contents: List<String>, options: Options, resume: Boolean = false, chatId: String = "",
     ): Flow<Event> = flow {
-        stopRequested = false
         mutex.withLock {
             // Stop may be tapped while a prefill still holds the engine.
-            if (request.isStopped || stopRequested) {
+            if (stopRequested) {
                 emit(Event.Finished(0, 0.0, End.Stopped))
                 return@withLock
             }
@@ -150,9 +155,10 @@ class LlamaEngine internal constructor(
                 options.minP,
                 options.presencePenalty,
                 options.maxTokens,
+                chatId.toByteArray(Charsets.UTF_8),
             )
             if (promptTokens < 0) throw EngineException(promptTokens, messageFor(promptTokens))
-            if (request.isStopped || stopRequested) native.stop()
+            if (stopRequested) native.stop()
             emit(Event.Started(promptTokens))
 
             val start = System.nanoTime()
@@ -168,6 +174,29 @@ class LlamaEngine internal constructor(
         }
     }.flowOn(dispatcher)
 
+    /** Starts a user request, before loading or waiting for the engine. */
+    fun beginReply() {
+        stopRequested = false
+        native.beginReply()
+    }
+
+    /** Fits shared text using the model's tokenizer, including the chat format and reply reserve. */
+    suspend fun fitShared(
+        roles: List<String>, contents: List<String>, instruction: String, text: String,
+        thinking: Boolean, maxTokens: Int,
+    ): String = mutex.withLock {
+        withContext(dispatcher) {
+            if (stopRequested) throw EngineException(ERR_ABORTED, messageFor(ERR_ABORTED))
+            val encoded = text.toByteArray(Charsets.UTF_8)
+            val length = native.fitShared(
+                bytes(roles), bytes(contents), instruction.toByteArray(Charsets.UTF_8), encoded, thinking, maxTokens,
+            )
+            if (stopRequested) throw EngineException(ERR_ABORTED, messageFor(ERR_ABORTED))
+            if (length < 0) throw EngineException(length, messageFor(length))
+            encoded.copyOf(length).toString(Charsets.UTF_8)
+        }
+    }
+
     fun stop() {
         stopRequested = true
         native.stop()
@@ -177,10 +206,12 @@ class LlamaEngine internal constructor(
      * Gets the model through a conversation before the user sends their next message, so that
      * only that message is left to process. A reply waiting to start simply queues behind it.
      */
-    suspend fun prefill(roles: List<String>, contents: List<String>, thinking: Boolean, maxTokens: Int) {
+    suspend fun prefill(roles: List<String>, contents: List<String>, thinking: Boolean, maxTokens: Int, chatId: String = "") {
         mutex.withLock {
             withContext(dispatcher) {
-                if (_state.value is State.Ready) native.prefill(bytes(roles), bytes(contents), thinking, maxTokens)
+                if (_state.value is State.Ready) {
+                    native.prefill(bytes(roles), bytes(contents), thinking, maxTokens, chatId.toByteArray(Charsets.UTF_8))
+                }
             }
         }
     }
@@ -210,11 +241,15 @@ class LlamaEngine internal constructor(
         }
     }
 
-    /** Drops the conversation from the cache and from disk, for when chats are deleted. */
-    suspend fun forget() = mutex.withLock {
+    /** Drops only this chat's live/saved cache, or both unconditionally when deleting all chats. */
+    suspend fun forget(chatId: String? = null) = mutex.withLock {
         withContext(dispatcher) {
-            if (loadedKey != null) native.forget()
-            sessionFile.delete()
+            if (loadedKey != null && (chatId == null || native.chatId()?.toString(Charsets.UTF_8) == chatId)) {
+                native.forget()
+            }
+            if (chatId == null || native.sessionChatId(sessionFile.path)?.toString(Charsets.UTF_8) == chatId) {
+                sessionFile.delete()
+            }
         }
     }
 
